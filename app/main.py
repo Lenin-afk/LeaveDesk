@@ -1,6 +1,6 @@
 from app.routers import auth, leave, wfh, manager
 from fastapi import FastAPI
-from app.database import Base, engine
+from app.database.connection import Base, engine
 from app import models
 
 app = FastAPI(title="LeaveDesk")

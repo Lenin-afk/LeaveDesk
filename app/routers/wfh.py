@@ -1,44 +1,72 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from app.database import get_db
-from app.models import User, LeaveRequest, WFHRequest
-from app.schemas import WFHCreate
-from app.security import get_current_user
 from datetime import date, timedelta
+
+from app.database.connection import get_db
+from app.models import User, WFHRequest
+from app.schemas import WFHCreate
+from app.core.security import get_current_user
+from app.enums import RequestStatus
+
+from app.repositories.wfh_repository import (
+    get_existing_wfh_requests,
+    get_overlapping_full_day_leaves,
+    create_wfh,
+    get_user_wfh_requests,
+    get_user_wfh_by_id,
+    cancel_wfh as cancel_wfh_repository
+)
 
 router = APIRouter(prefix="/wfh", tags=["WFH"])
 
 
 @router.post("")
-def create_wfh(data: WFHCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def create_wfh_request(
+    data: WFHCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    if data.start_date > data.end_date:
+        raise HTTPException(
+            status_code=422,
+            detail="Start date cannot be after end date"
+        )
+
     working_days = 0
     current_date = data.start_date
 
     while current_date <= data.end_date:
         if current_date.weekday() < 5:
             working_days += 1
-        current_date += (timedelta(days=1))
+        current_date += timedelta(days=1)
+
+    if working_days == 0:
+        raise HTTPException(
+            status_code=422,
+            detail="WFH must include at least one working day"
+        )
 
     if working_days > 2:
         raise HTTPException(
-            status_code=422, detail="WFH exceeds two working days")
+            status_code=422,
+            detail="WFH exceeds two working days"
+        )
 
-    existing_requests = db.query(WFHRequest).filter(
-        WFHRequest.user_id == current_user.id,
-        WFHRequest.status.in_(["PENDING", "APPROVED"])
-    ).all()
+    existing_requests = get_existing_wfh_requests(db, current_user.id)
 
     for existing in existing_requests:
         if existing.start_date <= data.end_date and existing.end_date >= data.start_date:
-            raise HTTPException(status_code=409, detail="WFH dates overlaps")
+            raise HTTPException(
+                status_code=409,
+                detail="WFH dates overlaps"
+            )
 
-    existing_leaves = db.query(LeaveRequest).filter(
-        LeaveRequest.user_id == current_user.id,
-        LeaveRequest.status.in_(["PENDING", "APPROVED"]),
-        LeaveRequest.duration_type == "FULL_DAY",
-        LeaveRequest.date >= data.start_date,
-        LeaveRequest.date <= data.end_date
-    ).all()
+    existing_leaves = get_overlapping_full_day_leaves(
+        db,
+        current_user.id,
+        data.start_date,
+        data.end_date
+    )
 
     if existing_leaves:
         raise HTTPException(
@@ -53,43 +81,44 @@ def create_wfh(data: WFHCreate, db: Session = Depends(get_db), current_user: Use
         reason=data.reason
     )
 
-    db.add(request)
-    db.commit()
-    db.refresh(request)
-
-    return request
+    return create_wfh(db, request)
 
 
 @router.get("/me")
-def get_my_wfh(status: str | None = None,
-               from_date: date | None = None,
-               to_date: date | None = None,
-               db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    query = db.query(WFHRequest).filter(
-        WFHRequest.user_id == current_user.id
+def get_my_wfh(
+    status: str | None = None,
+    from_date: date | None = None,
+    to_date: date | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    return get_user_wfh_requests(
+        db,
+        current_user.id,
+        status,
+        from_date,
+        to_date
     )
-    if status:
-        query = query.filter(WFHRequest.status == status)
-    if from_date:
-        query = query.filter(WFHRequest.start_date >= from_date)
-    if to_date:
-        query = query.filter(WFHRequest.end_date <= to_date)
-
-    return query.order_by(WFHRequest.created_at.desc()).all()
 
 
 @router.post("/{wfh_id}/cancel")
-def cancel_wfh(wfh_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    request = db.query(WFHRequest).filter(
-        WFHRequest.id == wfh_id,
-        WFHRequest.user_id == current_user.id
-    ).first()
+def cancel_wfh_request(
+    wfh_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    request = get_user_wfh_by_id(db, wfh_id, current_user.id)
+
     if request is None:
         raise HTTPException(
-            status_code=404, detail="No record / User not allowed")
-    if request.status != "PENDING":
-        raise HTTPException(status_code=409, detail="Cannot cancel")
-    request.status = "CANCELLED"
-    db.commit()
-    db.refresh(request)
-    return request
+            status_code=404,
+            detail="No record / User not allowed"
+        )
+
+    if request.status != RequestStatus.PENDING.value:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot cancel"
+        )
+
+    return cancel_wfh_repository(db, request)
